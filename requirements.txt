@@ -1,4 +1,5 @@
-ultralytics
+ultralytics>=8.3.0
 opencv-python
-gradio
+gradio>=4.44
 torch
+lap>=0.5.12
