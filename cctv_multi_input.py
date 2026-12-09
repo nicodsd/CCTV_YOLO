@@ -18,6 +18,7 @@ from cctv_core import (
     LowResDetector,
     TrackAnalytics,
     VideoSource,
+    WebhookSender,
     build_hud,
     draw_detections,
     draw_hud,
@@ -45,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--tracker", default="bytetrack.yaml", choices=["bytetrack.yaml", "botsort.yaml"])
     p.add_argument("--line", default="",
                    help="Línea de conteo normalizada 'x1,y1,x2,y2' (0-1). Requiere --track. Ej: 0,0.5,1,0.5")
+    p.add_argument("--webhook", default="",
+                   help="URL POST para registrar entradas/salidas (ej: http://127.0.0.1:4321/api/events)")
+    p.add_argument("--camera-name", default="Puerta Principal",
+                   help="Nombre de la cámara enviado al dashboard")
+    p.add_argument("--webhook-key", default="",
+                   help="API key opcional (cabecera x-api-key) para el webhook")
     p.add_argument("--device", default=None, help="cuda:0 / cpu (auto por defecto)")
     p.add_argument("--half", action="store_true", help="FP16 en GPU (probar: en GTX 16xx a veces no acelera)")
     p.add_argument("--rtsp-transport", choices=["tcp", "udp"], default=None,
@@ -57,6 +64,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
 
+    if args.webhook and not args.line:
+        print("[AVISO] --webhook activo sin --line: usando línea horizontal al centro (0,0.5,1,0.5).")
+        args.line = "0,0.5,1,0.5"
     if args.line and not args.track:
         print("[AVISO] --line requiere --track; activando tracking automáticamente.")
         args.track = True
@@ -78,6 +88,11 @@ def main() -> int:
     print(f"-> Dispositivo: {detector.device.upper()}")
 
     analytics = TrackAnalytics(line_norm=parse_line(args.line)) if args.track else None
+    webhook = (
+        WebhookSender(args.webhook, camera=args.camera_name, source=mask_credentials(args.source),
+                      api_key=args.webhook_key or None)
+        if args.webhook else None
+    )
 
     src = VideoSource(args.source, rtsp_transport=args.rtsp_transport)
     print(f"-> Conectando a la fuente ({src.kind}): {mask_credentials(src.source)}")
@@ -90,9 +105,44 @@ def main() -> int:
     print(f"-> Fuente abierta: {src.width}x{src.height} @ {src.fps or '?'} fps")
     mode = f"{args.low_res[0]}x{args.low_res[1]} (fijo)" if args.low_res else f"lado largo {args.imgsz}px"
     print(f"-> Inferencia en baja resolución: {mode}")
+    draw_state = {"pt_a": None, "cursor": None, "size": (max(1, src.width), max(1, src.height))}
+
     if not args.no_show:
-        print("Presiona 'q' o ESC en la ventana para salir.\n")
+        print("Controles: clic izq A -> B para dibujar línea | 'f' invertir IN/OUT | 'r' o clic der borrar | 'q'/ESC salir.\n")
         cv2.namedWindow("CCTV YOLO Multi-Input", cv2.WINDOW_NORMAL)
+
+        def _on_mouse(event, x, y, flags, param):
+            nonlocal analytics
+            fw, fh = draw_state["size"]
+            nx = round(max(0.0, min(1.0, x / max(1, fw))), 3)
+            ny = round(max(0.0, min(1.0, y / max(1, fh))), 3)
+            if event == cv2.EVENT_MOUSEMOVE and draw_state["pt_a"] is not None:
+                draw_state["cursor"] = (x, y)
+            elif event == cv2.EVENT_LBUTTONDOWN:
+                if draw_state["pt_a"] is None:
+                    draw_state["pt_a"] = (nx, ny)
+                    draw_state["cursor"] = (x, y)
+                    print(f"-> Punto A: ({nx}, {ny}) — haz clic en el punto B...")
+                else:
+                    ax, ay = draw_state["pt_a"]
+                    draw_state["pt_a"] = None
+                    draw_state["cursor"] = None
+                    ln = (ax, ay, nx, ny)
+                    if not detector.track:
+                        detector.track = True
+                    if analytics is None:
+                        analytics = TrackAnalytics(line_norm=ln)
+                    else:
+                        analytics.line_norm = ln
+                    print(f"-> Línea fijada: --line {ax:.3f},{ay:.3f},{nx:.3f},{ny:.3f}")
+            elif event == cv2.EVENT_RBUTTONDOWN:
+                draw_state["pt_a"] = None
+                draw_state["cursor"] = None
+                if analytics is not None:
+                    analytics.line_norm = None
+                print("-> Línea borrada.")
+
+        cv2.setMouseCallback("CCTV YOLO Multi-Input", _on_mouse)
 
     writer = None
     fps_meter = FPSMeter()
@@ -103,11 +153,22 @@ def main() -> int:
                 print("Fin del video o pérdida de conexión con el stream.")
                 break
 
+            draw_state["size"] = (frame.shape[1], frame.shape[0])
             dets = detector(frame)
             if analytics is not None:
-                analytics.update(dets, frame.shape[1], frame.shape[0])
+                events = analytics.update(dets, frame.shape[1], frame.shape[0])
+                if webhook is not None:
+                    webhook.record_frame(analytics, events)
 
             draw_detections(frame, dets, analytics)
+            if draw_state["pt_a"] is not None:
+                ax_px = int(draw_state["pt_a"][0] * frame.shape[1])
+                ay_px = int(draw_state["pt_a"][1] * frame.shape[0])
+                cv2.circle(frame, (ax_px, ay_px), 7, (0, 255, 255), -1)
+                if draw_state["cursor"] is not None:
+                    cv2.line(frame, (ax_px, ay_px), draw_state["cursor"], (0, 255, 255), 2)
+                cv2.putText(frame, "A -> clic B", (ax_px + 10, max(24, ay_px - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2, cv2.LINE_AA)
             draw_hud(frame, build_hud(fps_meter.tick(), detector, dets, analytics))
 
             if args.save:
@@ -122,12 +183,25 @@ def main() -> int:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
+                if key == ord("f") and analytics is not None and analytics.line_norm:
+                    x1, y1, x2, y2 = analytics.line_norm
+                    analytics.line_norm = (x2, y2, x1, y1)
+                    print(f"-> Dirección invertida: --line {x2:.3f},{y2:.3f},{x1:.3f},{y1:.3f}")
+                elif key == ord("r"):
+                    draw_state["pt_a"] = None
+                    draw_state["cursor"] = None
+                    if analytics is not None:
+                        analytics.line_norm = None
+                    print("-> Línea borrada.")
                 if cv2.getWindowProperty("CCTV YOLO Multi-Input", cv2.WND_PROP_VISIBLE) < 1:
                     break
     except KeyboardInterrupt:
         pass
     finally:
         src.release()
+        if webhook is not None:
+            webhook.close()
+            print(f"-> Webhook: {webhook.sent} paquetes ({webhook.events_sent} cruces), {webhook.failed} fallidos")
         if writer is not None:
             writer.release()
             print(f"-> Video guardado en: {args.save}")

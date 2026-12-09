@@ -3,3 +3,4 @@ opencv-python
 gradio>=4.44
 torch
 lap>=0.5.12
+yt-dlp

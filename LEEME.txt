@@ -1,0 +1,46 @@
+CCTV YOLO + Dashboard Astro - Deteccion y conteo de personas (Windows 10/11)
+=============================================================================
+
+INSTALACION EN OTRA PC (solo la primera vez, requiere Internet)
+  1. Descomprime CCTV_YOLO.zip en una carpeta (ej: C:\CCTV_YOLO).
+  2. Doble clic en  install.bat
+     - Instala Python 3.12 (si falta) y Node.js LTS (si falta) con winget.
+     - Detecta GPU NVIDIA: si hay usa CUDA (~2.5 GB), si no, usa CPU (~300 MB).
+     - Instala dependencias de Python y compila el Dashboard Astro en dashboard\.
+     Si instalo Python o Node.js y pide volver a ejecutarlo, cierra la ventana
+     y haz doble clic en install.bat otra vez.
+
+USO DIARIO (2 clics)
+  - Doble clic en  start.bat
+    Abre automaticamente:
+      * Detector CCTV YOLO : http://127.0.0.1:7860
+      * Dashboard Astro    : http://localhost:4321
+  - (Opcional) start_lan.bat -> igual, pero accesible desde otros equipos de la red.
+
+PASOS EN LA APP (http://127.0.0.1:7860)
+  1. Elige la fuente:
+       * Camara IP / URL : rtsp://usuario:clave@IP:554/ruta  (o YouTube / .m3u8)
+                           Si la camara no conecta, en "Avanzado" elige UDP.
+       * Webcam local    : indice 0, 1...
+       * Subir video     : archivo .mp4
+  2. En "Tracking, conteo y Dashboard Astro":
+       * Pulsa "Capturar frame" y haz clic en A y luego clic en B para dibujar
+         la linea de la puerta (la flecha amarilla indica el lado ADENTRO / IN).
+       * Marca "Registrar entradas/salidas en Dashboard Astro".
+       * (Recomendado) En "Clases", escribe: person
+  3. Pulsa "Iniciar". Cada 3 segundos envia al Dashboard las personas dentro
+     del espacio + las entradas y salidas registradas.
+
+CERRAR TODO
+  Doble clic en  stop.bat  (o cierra las ventanas negras).
+
+VERSION CONSOLA (opcional, ventana OpenCV directa)
+  .venv\Scripts\python.exe cctv_multi_input.py --source 0 --classes person --webhook http://localhost:4321/api/events
+
+RENDIMIENTO
+  Sin GPU, deja "Resolucion de inferencia" en 320 para mantener buenos FPS.
+
+PROBLEMAS
+  - "No se pudo abrir la fuente": revisa IP/usuario/clave y que la camara este
+    en la misma red; prueba transporte UDP o TCP.
+  - Para reinstalar desde cero: borra .venv y dashboard\node_modules, y ejecuta install.bat.

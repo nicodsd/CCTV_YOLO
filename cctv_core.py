@@ -12,13 +12,18 @@ original de alta resolución— y añade:
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import platform
+import queue
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
@@ -63,6 +68,55 @@ def mask_credentials(source: Source) -> str:
         user = creds.split(":", 1)[0]
         return f"{scheme}://{user}:***@{host}"
     return s
+
+
+# Páginas de video (no son streams directos): se resuelven con yt-dlp a la URL real del video.
+WEB_VIDEO_HOSTS = ("youtube.com", "youtu.be", "twitch.tv", "vimeo.com", "dailymotion.com",
+                   "facebook.com", "fb.watch", "tiktok.com", "kick.com", "instagram.com", "x.com")
+
+
+def is_web_video(source: Source) -> bool:
+    if not isinstance(source, str) or not source.lower().startswith(("http://", "https://")):
+        return False
+    from urllib.parse import urlparse
+    host = (urlparse(source).hostname or "").lower()
+    return any(host == h or host.endswith("." + h) for h in WEB_VIDEO_HOSTS)
+
+
+def _is_segmented_stream(source: Source) -> bool:
+    """Streams HTTP/HTTPS (HLS .m3u8, YouTube Live...) llegan por segmentos: requieren pacing."""
+    return isinstance(source, str) and source.lower().startswith(("http://", "https://"))
+
+
+def resolve_web_video(url: str, max_height: int = 1080) -> tuple[str, bool, str]:
+    """
+    Convierte una URL de página (YouTube, Twitch...) en la URL directa que FFmpeg/OpenCV puede leer.
+    Devuelve (url_directa, es_en_vivo, titulo). Solo se pide la pista de video (no hace falta audio).
+    """
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise ConnectionError("Para URLs de YouTube/Twitch instala yt-dlp:  pip install yt-dlp") from exc
+
+    h = int(max_height)
+    # Preferir H.264 (OpenCV lo decodifica siempre), evitar DASH fragmentado y AV1.
+    fmt = (f"bestvideo[height<={h}][vcodec^=avc1][protocol!*=dash]"
+           f"/bestvideo[height<={h}][vcodec!^=av01][protocol!*=dash]"
+           f"/best[height<={h}][protocol!*=dash]/best")
+    opts = {"quiet": True, "no_warnings": True, "noplaylist": True, "format": fmt}
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:  # noqa: BLE001
+        msg = str(exc).replace("ERROR: ", "").strip()
+        raise ConnectionError(f"No se pudo obtener el video de {url}: {msg}") from exc
+
+    if info.get("_type") == "playlist" and info.get("entries"):
+        info = next(e for e in info["entries"] if e)
+    direct = info.get("url") or (info.get("requested_formats") or [{}])[0].get("url")
+    if not direct:
+        raise ConnectionError(f"yt-dlp no devolvió una URL reproducible para {url}")
+    return direct, bool(info.get("is_live")), info.get("title") or ""
 
 
 def open_capture(source: Source, rtsp_transport: Optional[str] = None) -> cv2.VideoCapture:
@@ -118,6 +172,8 @@ class VideoSource:
         self.max_retries = max_retries
         self.read_timeout = read_timeout
 
+        self.title = ""
+        self._cap_source: Source = self.source  # URL realmente abierta (puede diferir con yt-dlp)
         self.cap: Optional[cv2.VideoCapture] = None
         self.fps: float = 0.0
         self.width = self.height = 0
@@ -125,17 +181,33 @@ class VideoSource:
         self._frame: Optional[np.ndarray] = None
         self._seq = 0
         self._last_seq = 0
+        self._paced = False
+        self._buf: deque = deque()
+        self._buf_max = 36
+        self._next_t: Optional[float] = None
         self._ended = False
         self._stop = threading.Event()
         self._cond = threading.Condition()
         self._thread: Optional[threading.Thread] = None
 
     # ------------------------------------------------------------------ apertura
+    def _resolve(self):
+        """Para YouTube/Twitch obtiene la URL directa (expira: se vuelve a pedir al reconectar)."""
+        if self.kind == "stream" and is_web_video(self.source):
+            self._cap_source, live, self.title = resolve_web_video(self.source)
+            # Video grabado (no en vivo): leer todos los frames en orden, como un archivo.
+            self.is_live = live
+            self.reconnect = self.reconnect and live
+        else:
+            self._cap_source = self.source
+
     def open(self) -> "VideoSource":
-        self.cap = open_capture(self.source, self.rtsp_transport)
+        self._resolve()
+        self.cap = open_capture(self._cap_source, self.rtsp_transport)
         if not self.cap.isOpened():
             raise ConnectionError(f"No se pudo abrir la fuente: {mask_credentials(self.source)}")
         self._read_props()
+        self._paced = self.is_live and _is_segmented_stream(self._cap_source)
         if self.is_live:
             self._thread = threading.Thread(target=self._reader_loop, name="LiveReader", daemon=True)
             self._thread.start()
@@ -146,17 +218,29 @@ class VideoSource:
         self.fps = fps if fps and 0 < fps < 240 else 0.0
         self.width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        # ~1.2 s de colchón para absorber la descarga entre segmentos HLS sin tirones ni picos
+        self._buf_max = max(15, min(45, int((self.fps or 30.0) * 1.2)))
 
     # ------------------------------------------------------------------ hilo en vivo
     def _reader_loop(self):
         retries = 0
         while not self._stop.is_set():
+            if self._paced:
+                with self._cond:
+                    while len(self._buf) >= self._buf_max and not self._stop.is_set():
+                        self._cond.wait(timeout=0.5)
+                if self._stop.is_set():
+                    break
+
             ok, frame = self.cap.read()
             if ok and frame is not None:
                 retries = 0
                 with self._cond:
-                    self._frame = frame
-                    self._seq += 1
+                    if self._paced:
+                        self._buf.append(frame)
+                    else:
+                        self._frame = frame
+                        self._seq += 1
                     self._cond.notify_all()
                 continue
 
@@ -168,7 +252,8 @@ class VideoSource:
                 if self._stop.wait(wait):
                     break
                 try:
-                    self.cap = open_capture(self.source, self.rtsp_transport)
+                    self._resolve()
+                    self.cap = open_capture(self._cap_source, self.rtsp_transport)
                     if self.cap.isOpened():
                         self._read_props()
                 except Exception as exc:  # noqa: BLE001
@@ -190,6 +275,9 @@ class VideoSource:
         if not self.is_live:
             return self.cap.read()
 
+        if self._paced:
+            return self._read_paced()
+
         deadline = time.monotonic() + self.read_timeout
         with self._cond:
             while self._seq == self._last_seq and not self._ended and not self._stop.is_set():
@@ -206,6 +294,47 @@ class VideoSource:
             self._last_seq = self._seq
             return True, self._frame
 
+    def _read_paced(self) -> tuple[bool, Optional[np.ndarray]]:
+        """Entrega frames al ritmo nativo del stream desde el buffer, absorbiendo pausas HLS."""
+        period = 1.0 / (self.fps if self.fps > 0 else 30.0)
+        if self._next_t is not None:
+            wait = (self._next_t + period) - time.monotonic()
+            if wait > 0.0 and self._stop.wait(wait):
+                return False, None
+
+        deadline = time.monotonic() + self.read_timeout
+        with self._cond:
+            while not self._buf and not self._ended and not self._stop.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if self.reconnect and not self._ended:
+                        deadline = time.monotonic() + self.read_timeout
+                        continue
+                    return False, None
+                self._cond.wait(timeout=min(remaining, 0.5))
+            if not self._buf or self._stop.is_set():
+                return False, None
+
+            now = time.monotonic()
+            if self._next_t is None:
+                frame = self._buf.popleft()
+                self._next_t = now
+            else:
+                target = self._next_t + period
+                lag = now - target
+                # Si la inferencia va más lenta que el stream, descartar frames atrasados para no ir en cámara lenta
+                if lag >= period and len(self._buf) > 1:
+                    skip = min(int(lag / period), len(self._buf) - 1)
+                    for _ in range(skip):
+                        self._buf.popleft()
+                    self._next_t = now if lag > 0.5 else target + skip * period
+                else:
+                    self._next_t = now if lag > 0.5 else target
+                frame = self._buf.popleft()
+
+            self._cond.notify_all()
+            return True, frame
+
     def interrupt(self):
         """Despierta un read() bloqueado desde otro hilo (p. ej. botón Detener de Gradio)."""
         self._stop.set()
@@ -215,6 +344,7 @@ class VideoSource:
     def release(self):
         self._stop.set()
         with self._cond:
+            self._buf.clear()
             self._cond.notify_all()
         if self._thread is not None:
             self._thread.join(timeout=2)
@@ -382,6 +512,18 @@ def parse_line(spec: Optional[str]) -> Optional[tuple[float, float, float, float
 
 
 @dataclass
+class CrossingEvent:
+    event_type: str  # "in" | "out"
+    track_id: int
+    label: str
+    confidence: float
+    count_in: int
+    count_out: int
+    occupancy: int
+    timestamp: str
+
+
+@dataclass
 class TrackAnalytics:
     """Estelas por ID, IDs únicos vistos y conteo de cruces de una línea virtual (IN/OUT)."""
 
@@ -395,6 +537,7 @@ class TrackAnalytics:
     last_off_line: dict = field(default_factory=dict)  # último punto (no sobre la línea) por ID
     count_in: int = 0
     count_out: int = 0
+    inside_count: int = 0
     _frame_idx: int = 0
 
     def __post_init__(self):
@@ -407,16 +550,20 @@ class TrackAnalytics:
         x1, y1, x2, y2 = self.line_norm
         return (int(x1 * w), int(y1 * h)), (int(x2 * w), int(y2 * h))
 
-    def update(self, dets: list[Detection], frame_w: int, frame_h: int):
+    def update(self, dets: list[Detection], frame_w: int, frame_h: int) -> list[CrossingEvent]:
         self._frame_idx += 1
         line = self.line_px(frame_w, frame_h)
+        events: list[CrossingEvent] = []
+        inside = 0
         for d in dets:
+            p = d.foot
+            if line and _side(line[0], line[1], p) > 0:
+                inside += 1
             if d.track_id is None:
                 continue
             tid = d.track_id
             self.unique_ids.add(tid)
             trail = self.trails[tid]
-            p = d.foot
             if line:
                 s = _side(line[0], line[1], p)
                 prev = self.last_off_line.get(tid)
@@ -427,16 +574,149 @@ class TrackAnalytics:
                             and _side(prev, p, line[0]) * _side(prev, p, line[1]) <= 0:
                         if s > 0:  # lado positivo -> "IN" (hacia donde apunta la flecha dibujada)
                             self.count_in += 1
+                            ev_type = "in"
                         else:
                             self.count_out += 1
+                            ev_type = "out"
+                        events.append(CrossingEvent(
+                            event_type=ev_type,
+                            track_id=tid,
+                            label=d.name,
+                            confidence=round(d.conf, 3),
+                            count_in=self.count_in,
+                            count_out=self.count_out,
+                            occupancy=max(0, self.count_in - self.count_out),
+                            timestamp=datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                        ))
                     self.last_off_line[tid] = p
             trail.append(p)
             self.last_seen[tid] = self._frame_idx
+        self.inside_count = inside
         # Limpieza de IDs que ya no aparecen
         for tid in [t for t, f in self.last_seen.items() if self._frame_idx - f > self.stale_frames]:
             self.trails.pop(tid, None)
             self.last_seen.pop(tid, None)
             self.last_off_line.pop(tid, None)
+        return events
+
+
+class WebhookSender:
+    """Agrupa estado actual (personas dentro) + cruces IN/OUT y envía un paquete JSON cada `interval` seg."""
+
+    def __init__(
+        self,
+        url: str,
+        camera: str = "Tienda",
+        source: str = "",
+        api_key: Optional[str] = None,
+        timeout: float = 3.0,
+        interval: float = 3.0,
+    ):
+        self.url = url.strip()
+        self.camera = camera.strip() or "Tienda"
+        self.source = source
+        self.api_key = api_key.strip() if api_key else None
+        self.timeout = timeout
+        self.interval = max(0.5, float(interval))
+        self.sent = 0
+        self.events_sent = 0
+        self.failed = 0
+        self.last_error = ""
+        self._lock = threading.Lock()
+        self._pending_events: list[dict] = []
+        self._state: dict = {"inside_count": 0, "count_in": 0, "count_out": 0, "occupancy": 0}
+        self._dirty = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._worker, name="WebhookSender", daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _event_to_dict(event: CrossingEvent) -> dict:
+        return {
+            "event_type": event.event_type,
+            "track_id": event.track_id,
+            "label": event.label,
+            "confidence": event.confidence,
+            "count_in": event.count_in,
+            "count_out": event.count_out,
+            "occupancy": event.occupancy,
+            "timestamp": event.timestamp,
+        }
+
+    def record_frame(self, analytics: TrackAnalytics, events: Sequence[CrossingEvent] = ()):
+        """Actualiza el conteo en tiempo real y encola cruces para el próximo envío cada 3 s."""
+        if self._stop.is_set() or not self.url:
+            return
+        with self._lock:
+            self._state = {
+                "inside_count": int(analytics.inside_count),
+                "count_in": int(analytics.count_in),
+                "count_out": int(analytics.count_out),
+                "occupancy": max(0, int(analytics.count_in) - int(analytics.count_out)),
+            }
+            for ev in events:
+                self._pending_events.append(self._event_to_dict(ev))
+            self._dirty = True
+
+    def send(self, event: CrossingEvent):
+        """Compatibilidad: registra un evento individual para el próximo paquete."""
+        if self._stop.is_set() or not self.url:
+            return
+        with self._lock:
+            self._state["count_in"] = event.count_in
+            self._state["count_out"] = event.count_out
+            self._state["occupancy"] = event.occupancy
+            self._pending_events.append(self._event_to_dict(event))
+            self._dirty = True
+
+    def _flush_once(self):
+        with self._lock:
+            if not self._dirty:
+                return
+            events = self._pending_events
+            self._pending_events = []
+            state = dict(self._state)
+            self._dirty = False
+
+        payload = {
+            "camera": self.camera,
+            "source": self.source,
+            "inside_count": state["inside_count"],
+            "count_in": state["count_in"],
+            "count_out": state["count_out"],
+            "occupancy": state["occupancy"],
+            "timestamp": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+            "events": events,
+        }
+        self._post(payload, len(events))
+
+    def _worker(self):
+        while not self._stop.wait(self.interval):
+            self._flush_once()
+        self._flush_once()
+
+    def _post(self, payload: dict, ev_count: int):
+        data = json.dumps(payload).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        req = urllib.request.Request(self.url, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if 200 <= resp.status < 300:
+                    self.sent += 1
+                    self.events_sent += ev_count
+                    self.last_error = ""
+                else:
+                    self.failed += 1
+                    self.last_error = f"HTTP {resp.status}"
+        except Exception as exc:  # noqa: BLE001
+            self.failed += 1
+            self.last_error = str(exc)
+
+    def close(self, timeout: float = 4.0):
+        self._stop.set()
+        self._thread.join(timeout=timeout)
 
 
 # =====================================================================================
@@ -520,7 +800,7 @@ def build_hud(fps: float, detector: LowResDetector, dets: list[Detection], analy
     if analytics is not None and detector.track:
         lines[-1] += f" | IDs unicos: {len(analytics.unique_ids)}"
         if analytics.line_norm:
-            lines.append(f"IN: {analytics.count_in}  OUT: {analytics.count_out}")
+            lines.append(f"IN: {analytics.count_in}  OUT: {analytics.count_out}  Dentro: {analytics.inside_count}")
     return lines
 
 
